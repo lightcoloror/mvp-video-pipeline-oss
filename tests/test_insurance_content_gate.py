@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from video_creation_pipeline.errors import ContractError
 from video_creation_pipeline.contract_io import canonical_json_sha256, payload_sha256
@@ -262,12 +263,13 @@ class InsuranceContentGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "creation time drifted"):
             validate_insurance_content_scan_report(tampered)
 
-    def test_release_gate_requires_and_binds_review_ready_insurance_scan(self) -> None:
-        fresh_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    @patch("video_creation_pipeline.creative_gates.datetime", wraps=datetime)
+    def test_release_gate_requires_and_binds_review_ready_insurance_scan(self, release_clock) -> None:
+        release_clock.now.return_value = datetime.fromisoformat(FIXED_AT).astimezone(timezone.utc)
         request_path, _, content_path = self._request(
             role="script",
             text="保险科普应以合同条款和实际审核为准。",
-            created_at=fresh_at,
+            created_at=FIXED_AT,
         )
         report_path = self.root / "release-insurance-report.json"
         report = run_insurance_content_scan(request_path, report_path)
@@ -297,8 +299,9 @@ class InsuranceContentGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "changed after"):
             validate_release_gate(gate)
 
-    def test_release_gate_rejects_missing_or_blocked_insurance_scan(self) -> None:
-        fresh_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+    @patch("video_creation_pipeline.creative_gates.datetime", wraps=datetime)
+    def test_release_gate_rejects_missing_or_blocked_insurance_scan(self, release_clock) -> None:
+        release_clock.now.return_value = datetime.fromisoformat(FIXED_AT).astimezone(timezone.utc)
         safe_path = self._text("approved-script.txt", "普通保险知识。")
         approvals, manifest, visual = self._release_inputs(safe_path)
         with self.assertRaisesRegex(ContractError, "supplied together"):
@@ -310,7 +313,7 @@ class InsuranceContentGateTests(unittest.TestCase):
             )
 
         request_path, _, _ = self._request(
-            role="hook", text="这款保险买了就赔。", created_at=fresh_at
+            role="hook", text="这款保险买了就赔。", created_at=FIXED_AT
         )
         blocked_path = self.root / "blocked-release-report.json"
         run_insurance_content_scan(request_path, blocked_path)

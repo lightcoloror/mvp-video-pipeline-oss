@@ -203,12 +203,23 @@ def compose(packaging_path, binding_path, cache_root, output_root, *, runner=Non
     cache.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     rendered, reused, assets, segment_receipts = [], [], [], []
-    policy = ReviewResourcePolicy(ffmpeg_threads=1)
+    policy = ReviewResourcePolicy.from_environment()
 
     def execute(operation, args, inputs, output, receipt, *, verbosity='error', capture_log_path=None):
         return execute_ffmpeg_with_receipt(
             operation,
-            ['ffmpeg', '-nostdin', '-v', verbosity, '-y', '-filter_threads', '1', '-filter_complex_threads', '1', *args],
+            [
+                'ffmpeg',
+                '-nostdin',
+                '-v',
+                verbosity,
+                '-y',
+                '-filter_threads',
+                str(policy.ffmpeg_threads),
+                '-filter_complex_threads',
+                str(policy.ffmpeg_threads),
+                *args,
+            ],
             inputs,
             [{'role': 'media', 'path': output}],
             receipt,

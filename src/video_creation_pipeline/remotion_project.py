@@ -8,8 +8,9 @@ import os
 import re
 import shutil
 import subprocess
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 from .contract_io import (
@@ -24,6 +25,11 @@ from .execution_receipts import (
     execute_ffmpeg_with_receipt,
     probe_media_metadata,
     validate_ffmpeg_execution_receipt,
+)
+from .review_resource_guard import (
+    ReviewResourceGuard,
+    ReviewResourcePolicy,
+    process_priority_kwargs,
 )
 from .object_scenes import (
     THREE_PACKAGES,
@@ -86,6 +92,9 @@ _SAFE_LAYOUT_MEDIA_RENDER_MODE = "explicit_safe_layout_media_preview"
 _SCENE_SAFE_LAYOUT_MEDIA_RENDER_MODE = "explicit_scene_safe_layout_media_preview"
 _REMOTION_IMAGE_EXTENSIONS = IMAGE_EXTENSIONS & {".jpeg", ".jpg", ".png", ".webp"}
 _REMOTION_VIDEO_EXTENSIONS = VIDEO_EXTENSIONS & {".m4v", ".mov", ".mp4", ".webm"}
+
+
+_ACTIVE_REMOTION_PRIORITY: ContextVar[str | None] = ContextVar("_ACTIVE_REMOTION_PRIORITY", default=None)
 
 
 def _requested_media_mode(
@@ -491,6 +500,9 @@ def run_remotion_candidate(
     *,
     browser_path: str | Path,
     timeout_s: float = 600.0,
+    resource_policy: ReviewResourcePolicy | None = None,
+    resource_snapshot_provider: Callable[[], Mapping[str, Any]] | None = None,
+    resource_lock_path: str | Path | None = None,
 ) -> dict[str, Any]:
     manifest_file = Path(manifest_path).expanduser().resolve()
     manifest = read_json_object(manifest_file, "Remotion project manifest")
@@ -515,52 +527,63 @@ def run_remotion_candidate(
     ):
         directory.mkdir(parents=True, exist_ok=True)
 
+    policy = resource_policy or ReviewResourcePolicy.from_environment()
     cli = Path(installed["cli_entry"]["path"])
     entry = project / "src" / "index.ts"
     composition_id = str(_object(manifest["project"])["composition_id"])
-    compositions = _run_remotion(
-        cli,
-        [
-            "compositions",
-            str(entry),
-            "--browser-executable",
-            str(browser),
-        ],
-        project,
-        timeout_s,
-    )
-    compositions_log = evidence_dir / "remotion-compositions.log"
-    _atomic_text(compositions["output"], compositions_log)
-    raw_output = intermediate_dir / "remotion-intermediate.mp4"
-    raw_staging = intermediate_dir / (f".remotion-intermediate.{uuid4().hex}.tmp.mp4")
+    priority_token = _ACTIVE_REMOTION_PRIORITY.set(policy.process_priority)
     try:
-        render = _run_remotion(
+        compositions = _run_remotion(
             cli,
             [
-                "render",
+                "compositions",
                 str(entry),
-                composition_id,
-                str(raw_staging),
                 "--browser-executable",
                 str(browser),
-                "--codec",
-                "h264",
-                "--pixel-format",
-                "yuv420p",
-                "--concurrency",
-                "1",
-                "--log=verbose",
-                "--overwrite",
             ],
             project,
             timeout_s,
         )
-        if not raw_staging.is_file():
-            raise ContractError("Remotion render did not produce an intermediate video")
-        raw_staging.replace(raw_output)
+        compositions_log = evidence_dir / "remotion-compositions.log"
+        _atomic_text(compositions["output"], compositions_log)
+        raw_output = intermediate_dir / "remotion-intermediate.mp4"
+        raw_staging = intermediate_dir / (f".remotion-intermediate.{uuid4().hex}.tmp.mp4")
+        remotion_guard = ReviewResourceGuard(
+            policy=policy,
+            lock_path=resource_lock_path,
+            snapshot_provider=resource_snapshot_provider,
+        )
+        try:
+            with remotion_guard:
+                render = _run_remotion(
+                    cli,
+                    [
+                        "render",
+                        str(entry),
+                        composition_id,
+                        str(raw_staging),
+                        "--browser-executable",
+                        str(browser),
+                        "--codec",
+                        "h264",
+                        "--pixel-format",
+                        "yuv420p",
+                        "--concurrency",
+                        str(policy.remotion_concurrency),
+                        "--log=verbose",
+                        "--overwrite",
+                    ],
+                    project,
+                    timeout_s,
+                )
+            if not raw_staging.is_file():
+                raise ContractError("Remotion render did not produce an intermediate video")
+            raw_staging.replace(raw_output)
+        finally:
+            if raw_staging.exists():
+                raw_staging.unlink()
     finally:
-        if raw_staging.exists():
-            raw_staging.unlink()
+        _ACTIVE_REMOTION_PRIORITY.reset(priority_token)
     render_log = evidence_dir / "remotion-render.log"
     _atomic_text(render["output"], render_log)
     subtitle_runtime: dict[str, Any] | None = None
@@ -638,6 +661,9 @@ def run_remotion_candidate(
         [{"role": "candidate_video_staging", "path": candidate_staging}],
         normalize_receipt,
         timeout_s=timeout_s,
+        resource_policy=policy,
+        resource_snapshot_provider=resource_snapshot_provider,
+        resource_lock_path=resource_lock_path,
     )
     _atomic_copy_promote(candidate_staging, candidate)
     probe_path = atomic_write_json(
@@ -662,6 +688,9 @@ def run_remotion_candidate(
         detector_receipt,
         capture_log_path=detector_log,
         timeout_s=timeout_s,
+        resource_policy=policy,
+        resource_snapshot_provider=resource_snapshot_provider,
+        resource_lock_path=resource_lock_path,
     )
     inputs = _object(manifest["inputs"])
     subtitle = inputs.get("subtitle_artifact")
@@ -726,6 +755,7 @@ def run_remotion_candidate(
             normalize_receipt, "Remotion normalize receipt"
         ),
         "qa_report": artifact_reference(qa_path, "Remotion QA report"),
+        "resource_guard": remotion_guard.receipt_metadata(),
         **(
             {"subtitle_runtime": subtitle_runtime}
             if subtitle_runtime is not None
@@ -851,6 +881,9 @@ def run_remotion_cover_candidates(
     *,
     browser_path: str | Path,
     timeout_s: float = 600.0,
+    resource_policy: ReviewResourcePolicy | None = None,
+    resource_snapshot_provider: Callable[[], Mapping[str, Any]] | None = None,
+    resource_lock_path: str | Path | None = None,
 ) -> dict[str, Any]:
     manifest_file = Path(manifest_path).expanduser().resolve()
     manifest = read_json_object(manifest_file, "Remotion project manifest")
@@ -871,6 +904,7 @@ def run_remotion_cover_candidates(
     ]
     if not variants:
         raise ContractError("Remotion project has no render-eligible title covers")
+    policy = resource_policy or ReviewResourcePolicy.from_environment()
     cli = Path(installed["cli_entry"]["path"])
     entry = project / "src" / "index.ts"
     evidence_dir = project / "evidence" / "covers"
@@ -878,76 +912,86 @@ def run_remotion_cover_candidates(
     qa_dir = project / "qa" / "covers"
     for directory in (evidence_dir, candidate_dir, qa_dir):
         directory.mkdir(parents=True, exist_ok=True)
-    compositions = _run_remotion(
-        cli,
-        ["compositions", str(entry), "--browser-executable", str(browser)],
-        project,
-        timeout_s,
-    )
-    compositions_log = evidence_dir / "remotion-cover-compositions.log"
-    _atomic_text(compositions["output"], compositions_log)
-
-    outputs: list[dict[str, Any]] = []
-    for variant in variants:
-        composition_id = str(variant.get("compositionId") or "")
-        candidate_name = f"{composition_id}.png"
-        output = candidate_dir / candidate_name
-        staging = candidate_dir / f".{composition_id}.{uuid4().hex}.tmp.png"
-        try:
-            render = _run_remotion(
-                cli,
-                [
-                    "still",
-                    str(entry),
-                    composition_id,
-                    str(staging),
-                    "--browser-executable",
-                    str(browser),
-                    "--image-format",
-                    "png",
-                    "--overwrite",
-                ],
-                project,
-                timeout_s,
-            )
-            if not staging.is_file():
-                raise ContractError("Remotion still did not produce a cover candidate")
-            staging.replace(output)
-        finally:
-            if staging.exists():
-                staging.unlink()
-        log = evidence_dir / f"{composition_id}.log"
-        _atomic_text(render["output"], log)
-        probe = probe_media_metadata(output)
-        probe_path = atomic_write_json(probe, qa_dir / f"{composition_id}.ffprobe.json")
-        actual_width, actual_height = _probe_dimensions(probe)
-        expected_width = _positive_int(variant.get("width"), "cover width")
-        expected_height = _positive_int(variant.get("height"), "cover height")
-        if (actual_width, actual_height) != (expected_width, expected_height):
-            raise ContractError("Remotion cover dimensions drifted from its profile")
-        outputs.append(
-            {
-                "composition_id": composition_id,
-                "candidate_id": str(variant.get("candidateId") or ""),
-                "profile_id": str(variant.get("profileId") or ""),
-                "expected_dimensions": {
-                    "width": expected_width,
-                    "height": expected_height,
-                },
-                "candidate_image": artifact_reference(
-                    output, f"Remotion cover {composition_id}"
-                ),
-                "render_log": artifact_reference(log, "Remotion cover render log"),
-                "probe": artifact_reference(probe_path, "Remotion cover probe"),
-                "automatic_qa": {
-                    "file_nonempty": output.stat().st_size > 0,
-                    "dimensions_match": True,
-                    "safe_zone_contract_bound": True,
-                    "small_size_visual_review_required": True,
-                    "face_blur_occlusion_review_required": True,
-                },
-            }
+    priority_token = _ACTIVE_REMOTION_PRIORITY.set(policy.process_priority)
+    try:
+        compositions = _run_remotion(
+            cli,
+            ["compositions", str(entry), "--browser-executable", str(browser)],
+            project,
+            timeout_s,
         )
+        compositions_log = evidence_dir / "remotion-cover-compositions.log"
+        _atomic_text(compositions["output"], compositions_log)
+
+        outputs: list[dict[str, Any]] = []
+        cover_guard = ReviewResourceGuard(
+            policy=policy,
+            lock_path=resource_lock_path,
+            snapshot_provider=resource_snapshot_provider,
+        )
+        with cover_guard:
+            for variant in variants:
+                composition_id = str(variant.get("compositionId") or "")
+                candidate_name = f"{composition_id}.png"
+                output = candidate_dir / candidate_name
+                staging = candidate_dir / f".{composition_id}.{uuid4().hex}.tmp.png"
+                try:
+                    render = _run_remotion(
+                        cli,
+                        [
+                            "still",
+                            str(entry),
+                            composition_id,
+                            str(staging),
+                            "--browser-executable",
+                            str(browser),
+                            "--image-format",
+                            "png",
+                            "--overwrite",
+                        ],
+                        project,
+                        timeout_s,
+                    )
+                    if not staging.is_file():
+                        raise ContractError("Remotion still did not produce a cover candidate")
+                    staging.replace(output)
+                finally:
+                    if staging.exists():
+                        staging.unlink()
+                log = evidence_dir / f"{composition_id}.log"
+                _atomic_text(render["output"], log)
+                probe = probe_media_metadata(output)
+                probe_path = atomic_write_json(probe, qa_dir / f"{composition_id}.ffprobe.json")
+                actual_width, actual_height = _probe_dimensions(probe)
+                expected_width = _positive_int(variant.get("width"), "cover width")
+                expected_height = _positive_int(variant.get("height"), "cover height")
+                if (actual_width, actual_height) != (expected_width, expected_height):
+                    raise ContractError("Remotion cover dimensions drifted from its profile")
+                outputs.append(
+                    {
+                        "composition_id": composition_id,
+                        "candidate_id": str(variant.get("candidateId") or ""),
+                        "profile_id": str(variant.get("profileId") or ""),
+                        "expected_dimensions": {
+                            "width": expected_width,
+                            "height": expected_height,
+                        },
+                        "candidate_image": artifact_reference(
+                            output, f"Remotion cover {composition_id}"
+                        ),
+                        "render_log": artifact_reference(log, "Remotion cover render log"),
+                        "probe": artifact_reference(probe_path, "Remotion cover probe"),
+                        "automatic_qa": {
+                            "file_nonempty": output.stat().st_size > 0,
+                            "dimensions_match": True,
+                            "safe_zone_contract_bound": True,
+                            "small_size_visual_review_required": True,
+                            "face_blur_occlusion_review_required": True,
+                        },
+                    }
+                )
+    finally:
+        _ACTIVE_REMOTION_PRIORITY.reset(priority_token)
 
     receipt: dict[str, Any] = {
         "schema": REMOTION_COVER_RUN_RECEIPT_SCHEMA,
@@ -961,6 +1005,7 @@ def run_remotion_cover_candidates(
         "compositions_log": artifact_reference(
             compositions_log, "Remotion cover compositions log"
         ),
+        "resource_guard": cover_guard.receipt_metadata(),
         "outputs": outputs,
         "readiness": {
             "automatic_technical_qa_passed": True,
@@ -2161,6 +2206,7 @@ def _run_remotion(
     env = os.environ.copy()
     env.pop("REMOTION_LICENSE_KEY", None)
     env["CI"] = "1"
+    priority = _ACTIVE_REMOTION_PRIORITY.get() or ReviewResourcePolicy.from_environment().process_priority
     try:
         result = subprocess.run(
             ["node", str(cli), *args],
@@ -2171,6 +2217,7 @@ def _run_remotion(
             errors="replace",
             timeout=float(timeout_s),
             check=False,
+            **process_priority_kwargs(priority),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ContractError(f"Remotion execution failed: {exc}") from exc
