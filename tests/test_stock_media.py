@@ -19,6 +19,7 @@ from video_creation_pipeline.errors import ContractError
 from video_creation_pipeline.music_pipeline import validate_music_asset_profile
 from video_creation_pipeline.stock_media import (
     build_licensed_media_asset,
+    build_sound_effect_mix_command,
     build_licensed_media_catalog,
     build_music_profile_from_licensed_asset,
     build_sound_effect_cue_sheet,
@@ -415,6 +416,168 @@ class StockMediaTests(unittest.TestCase):
             plan["selection_policy"]["candidate_mix_before_audition_allowed"]
         )
         self.assertFalse(plan["authority_boundary"]["release_without_audition_allowed"])
+
+    def test_explicit_omission_overlap_skips_cue_while_boundary_touch_selects(self) -> None:
+        profile_path = self._sound_effect_profile("whoosh", ["transition", "whoosh"])
+        source = self._json("omission-timeline.json", {"events": ["overlap", "boundary"]})
+        cues_path = self.root / "omission-cues.json"
+        cue_sheet = build_sound_effect_cue_sheet(
+            source,
+            [
+                {
+                    "cue_id": "touch-before",
+                    "timeline_start_s": 0.6,
+                    "duration_s": 0.4,
+                    "query": "transition whoosh",
+                    "required_tags": ["transition", "whoosh"],
+                    "evidence_ids": ["event-1"],
+                    "event": "flow.connect",
+                    "function": "transition",
+                    "priority": "primary",
+                    "visual_anchor": {"action": "card enters", "trigger": "onset"},
+                    "narration_anchor": {"text": "before pause", "position": "before"},
+                    "rationale": "ends exactly where omission starts",
+                },
+                {
+                    "cue_id": "overlap-cue",
+                    "timeline_start_s": 1.2,
+                    "duration_s": 0.5,
+                    "query": "transition whoosh",
+                    "required_tags": ["transition", "whoosh"],
+                    "evidence_ids": ["event-2"],
+                    "event": "flow.connect",
+                    "function": "transition",
+                    "priority": "primary",
+                    "visual_anchor": {"action": "card holds", "trigger": "impact"},
+                    "narration_anchor": {"text": "quiet comparison", "position": "during"},
+                    "rationale": "overlaps explicit omission window",
+                },
+                {
+                    "cue_id": "touch-after",
+                    "timeline_start_s": 2.0,
+                    "duration_s": 0.4,
+                    "query": "transition whoosh",
+                    "required_tags": ["transition", "whoosh"],
+                    "evidence_ids": ["event-3"],
+                    "event": "flow.connect",
+                    "function": "transition",
+                    "priority": "primary",
+                    "visual_anchor": {"action": "next card", "trigger": "settle"},
+                    "narration_anchor": {"text": "after pause", "position": "after"},
+                    "rationale": "starts exactly where omission ends",
+                },
+            ],
+            timeline_duration_s=4.0,
+            purpose="commercial",
+            platform="youtube",
+            semantic_spotting={
+                "timing_authority": "scene_timeline",
+                "sound_style": "general_knowledge",
+                "density_plan": {"profile": "sparse"},
+                "omissions": [
+                    {
+                        "omission_id": "quiet-comparison",
+                        "start_s": 1.0,
+                        "end_s": 2.0,
+                        "reason": "keep comparison silent",
+                        "evidence_ids": ["event-2"],
+                    }
+                ],
+            },
+        )
+        write_stock_media_contract(cue_sheet, cues_path)
+        plan = build_sound_effect_edit_plan(cues_path, [profile_path])
+        validate_sound_effect_edit_plan(plan)
+        by_id = {row["cue_id"]: row for row in plan["selections"]}
+        self.assertEqual(by_id["touch-before"]["status"], "auto_selected")
+        self.assertEqual(by_id["overlap-cue"]["status"], "intentional_none")
+        self.assertEqual(by_id["overlap-cue"]["reason"], "explicit_omission_overlaps_cue")
+        self.assertEqual(by_id["overlap-cue"]["omissions"][0]["omission_id"], "quiet-comparison")
+        self.assertEqual(by_id["touch-after"]["status"], "auto_selected")
+        self.assertEqual(plan["readiness"]["selected_count"], 2)
+        self.assertTrue(plan["readiness"]["render_eligible"])
+
+    def test_intentional_silence_allows_empty_profiles_and_copies_program(self) -> None:
+        source = self._json("silence-timeline.json", {"events": ["silence"]})
+        omissions = [
+            {
+                "omission_id": "intentional-pause",
+                "start_s": 0.5,
+                "end_s": 1.5,
+                "reason": "preserve original silence",
+                "evidence_ids": ["event-1"],
+            }
+        ]
+        empty_cues_path = self.root / "empty-omission-cues.json"
+        empty_sheet = build_sound_effect_cue_sheet(
+            source,
+            [],
+            timeline_duration_s=3.0,
+            purpose="commercial",
+            platform="youtube",
+            semantic_spotting={
+                "timing_authority": "scene_timeline",
+                "sound_style": "general_knowledge",
+                "density_plan": {"profile": "sparse"},
+                "omissions": omissions,
+            },
+        )
+        write_stock_media_contract(empty_sheet, empty_cues_path)
+        empty_plan = build_sound_effect_edit_plan(empty_cues_path, [])
+        validate_sound_effect_edit_plan(empty_plan)
+        self.assertEqual(empty_plan["readiness"]["selected_count"], 0)
+        self.assertTrue(empty_plan["readiness"]["render_eligible"])
+
+        omitted_cues_path = self.root / "all-omitted-cues.json"
+        omitted_sheet = build_sound_effect_cue_sheet(
+            source,
+            [
+                {
+                    "cue_id": "suppressed-cue",
+                    "timeline_start_s": 0.8,
+                    "duration_s": 0.4,
+                    "query": "transition whoosh",
+                    "evidence_ids": ["event-1"],
+                    "event": "flow.connect",
+                    "function": "transition",
+                    "priority": "primary",
+                    "visual_anchor": {"action": "hold frame", "trigger": "impact"},
+                    "narration_anchor": {"text": "silent beat", "position": "during"},
+                    "rationale": "covered by explicit omission",
+                }
+            ],
+            timeline_duration_s=3.0,
+            purpose="commercial",
+            platform="youtube",
+            semantic_spotting={
+                "timing_authority": "scene_timeline",
+                "sound_style": "general_knowledge",
+                "density_plan": {"profile": "sparse"},
+                "omissions": omissions,
+            },
+        )
+        write_stock_media_contract(omitted_sheet, omitted_cues_path)
+        omitted_plan = build_sound_effect_edit_plan(omitted_cues_path, [])
+        validate_sound_effect_edit_plan(omitted_plan)
+        self.assertEqual(omitted_plan["selections"][0]["status"], "intentional_none")
+        program = self._media("program.mp4", b"synthetic-mp4")
+        out_mp4 = self.root / "copied.mp4"
+        cmd = build_sound_effect_mix_command(program, omitted_plan, out_mp4)
+        self.assertEqual(cmd[-3:], ["-c", "copy", str(out_mp4)])
+
+        with self.assertRaisesRegex(ContractError, "requires cues"):
+            build_sound_effect_cue_sheet(source, [], timeline_duration_s=3.0)
+        no_omission_cues = self.root / "no-omission-cues.json"
+        write_stock_media_contract(
+            build_sound_effect_cue_sheet(
+                source,
+                [{"cue_id": "need-sfx", "timeline_start_s": 0.2, "duration_s": 0.2, "query": "whoosh"}],
+                timeline_duration_s=3.0,
+            ),
+            no_omission_cues,
+        )
+        with self.assertRaisesRegex(ContractError, "requires profiles"):
+            build_sound_effect_edit_plan(no_omission_cues, [])
 
     def test_semantic_sound_effect_spotting_rejects_fake_approval(self) -> None:
         source = self._json("semantic-source.json", {"events": ["warning"]})

@@ -819,6 +819,7 @@ def build_sound_effect_cue_sheet(
         duration,
         semantic=semantic_enabled,
         sound_style=sound_style,
+        allow_empty=bool(semantic_enabled and _object(semantic_spotting).get("omissions")),
     )
     payload: dict[str, Any] = {
         "schema": SOUND_EFFECT_CUE_SHEET_SCHEMA,
@@ -870,6 +871,7 @@ def validate_sound_effect_cue_sheet(payload: dict[str, Any]) -> None:
         duration,
         semantic=semantic_enabled,
         sound_style=sound_style,
+        allow_empty=bool(semantic_enabled and _object(semantic_raw).get("omissions")),
     )
     if payload.get("cues") != expected_cues:
         raise ContractError("sound effect cues are not normalized")
@@ -897,7 +899,10 @@ def build_sound_effect_edit_plan(
     cue_path = Path(cue_sheet_path).expanduser().resolve()
     cue_sheet = read_json_object(cue_path, "sound effect cue sheet")
     validate_sound_effect_cue_sheet(cue_sheet)
-    profiles, references = _load_sound_effect_profiles(profile_paths)
+    profiles, references = _load_sound_effect_profiles(
+        profile_paths,
+        allow_empty=bool(_object(cue_sheet.get("semantic_spotting")).get("omissions")),
+    )
     threshold = _ratio(min_score, "minimum sound effect score")
     margin = _ratio(min_margin, "minimum sound effect score margin")
     selections, rejected = _score_sound_effects(
@@ -917,7 +922,10 @@ def build_sound_effect_edit_plan(
     }
     readiness: dict[str, Any] = {
         "render_eligible": unresolved == 0,
-        "selected_count": len(selections) - unresolved,
+        "selected_count": sum(
+            row["status"] not in {"missing_material", "intentional_none"}
+            for row in selections
+        ),
         "missing_material_count": unresolved,
         "candidate_only": True,
     }
@@ -989,7 +997,8 @@ def validate_sound_effect_edit_plan(payload: dict[str, Any]) -> None:
     if payload.get("cue_sheet_sha256") != cue_sheet.get("cue_sheet_sha256"):
         raise ContractError("sound effect edit plan binds a stale cue sheet")
     profiles, expected_references = _load_sound_effect_profile_references(
-        payload.get("profiles")
+        payload.get("profiles"),
+        allow_empty=bool(_object(cue_sheet.get("semantic_spotting")).get("omissions")),
     )
     if payload.get("profiles") != expected_references:
         raise ContractError("sound effect profile references are not normalized")
@@ -1032,7 +1041,10 @@ def validate_sound_effect_edit_plan(payload: dict[str, Any]) -> None:
     unresolved = sum(row["status"] == "missing_material" for row in expected_selections)
     expected_readiness = {
         "render_eligible": unresolved == 0,
-        "selected_count": len(expected_selections) - unresolved,
+        "selected_count": sum(
+            row["status"] not in {"missing_material", "intentional_none"}
+            for row in expected_selections
+        ),
         "missing_material_count": unresolved,
         "candidate_only": True,
     }
@@ -1090,10 +1102,33 @@ def build_sound_effect_mix_command(
         raise ContractError("sound effect mix cannot overwrite the program video")
     output.parent.mkdir(parents=True, exist_ok=True)
     selections = [
-        row for row in edit_plan["selections"] if row["status"] != "missing_material"
+        row
+        for row in edit_plan["selections"]
+        if row["status"] not in {"missing_material", "intentional_none"}
     ]
     if not selections:
-        raise ContractError("sound effect mix requires selected effects")
+        # A deliberate empty/omitted sound design keeps the original program.
+        cue_sheet = read_json_object(
+            validate_artifact_reference(
+                _object(edit_plan["cue_sheet"]), "sound effect cue sheet"
+            ),
+            "sound effect cue sheet",
+        )
+        if not _object(cue_sheet.get("semantic_spotting")).get("omissions"):
+            raise ContractError("sound effect mix requires selected effects")
+        return [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(program),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-c",
+            "copy",
+            str(output),
+        ]
     command = ["ffmpeg", "-y", "-i", str(program)]
     for row in selections:
         command.extend(["-i", row["source_audio"]["path"]])
@@ -1159,7 +1194,7 @@ def execute_sound_effect_mix(
         {"role": "sound_effect_edit_plan", "path": plan_path},
     ]
     for index, row in enumerate(plan["selections"], 1):
-        if row["status"] != "missing_material":
+        if row["status"] not in {"missing_material", "intentional_none"}:
             inputs.append(
                 {
                     "role": f"sound_effect_{index:02}",
@@ -1297,9 +1332,10 @@ def _normalize_cues(
     *,
     semantic: bool = False,
     sound_style: str = "general_knowledge",
+    allow_empty: bool = False,
 ) -> list[dict[str, Any]]:
     rows = list(cues)
-    if not rows:
+    if not rows and not allow_empty:
         raise ContractError("sound effect cue sheet requires cues")
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1533,6 +1569,8 @@ def _number_range(
 
 def _load_sound_effect_profiles(
     paths: Iterable[str | Path],
+    *,
+    allow_empty: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     profiles: dict[str, dict[str, Any]] = {}
     references: list[dict[str, Any]] = []
@@ -1551,7 +1589,7 @@ def _load_sound_effect_profiles(
                 "profile_sha256": profile["profile_sha256"],
             }
         )
-    if not profiles:
+    if not profiles and not allow_empty:
         raise ContractError("sound effect planning requires profiles")
     references.sort(key=lambda row: row["asset_id"])
     return profiles, references
@@ -1559,6 +1597,8 @@ def _load_sound_effect_profiles(
 
 def _load_sound_effect_profile_references(
     value: Any,
+    *,
+    allow_empty: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     rows = value if isinstance(value, list) else []
     paths = []
@@ -1567,7 +1607,7 @@ def _load_sound_effect_profile_references(
             _object(_object(row).get("artifact")), "sound effect profile"
         )
         paths.append(path)
-    return _load_sound_effect_profiles(paths)
+    return _load_sound_effect_profiles(paths, allow_empty=allow_empty)
 
 
 def _score_sound_effects(
@@ -1580,6 +1620,25 @@ def _score_sound_effects(
     selections: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     for cue in cue_sheet["cues"]:
+        omissions = _object(cue_sheet.get("semantic_spotting")).get("omissions") or []
+        conflicts = [
+            item
+            for item in omissions
+            if cue["timeline_start_s"] < item["end_s"]
+            and cue["timeline_start_s"] + cue["duration_s"] > item["start_s"]
+        ]
+        if conflicts:
+            selections.append(
+                {
+                    "cue_id": cue["cue_id"],
+                    "status": "intentional_none",
+                    "timeline_start_s": cue["timeline_start_s"],
+                    "duration_s": cue["duration_s"],
+                    "reason": "explicit_omission_overlaps_cue",
+                    "omissions": conflicts,
+                }
+            )
+            continue
         ranked: list[dict[str, Any]] = []
         for asset_id, profile in profiles.items():
             reasons: list[str] = []
