@@ -22,6 +22,8 @@ from .review_resource_guard import (
     ReviewResourcePolicy,
     apply_ffmpeg_thread_limit,
     below_normal_priority_kwargs,
+    is_operation_exempt_from_heavy_gate,
+    process_priority_kwargs,
 )
 
 SPEECH_EXECUTION_RECEIPT_SCHEMA = "video_creation_pipeline.speech_execution_receipt.v1"
@@ -49,6 +51,7 @@ RESOURCE_GUARDED_REVIEW_OPERATIONS = {
     "audio_qa",
     "technical_qa",
 }
+RESOURCE_GUARDED_HEAVY_OPERATIONS = set(FFMPEG_OPERATIONS)
 
 
 def resolve_media_tool(tool: str) -> str:
@@ -363,7 +366,7 @@ def execute_ffmpeg_with_receipt(
         raise ContractError("ffmpeg executable was not found")
     selected_runner = runner or subprocess.run
     guarded = (
-        operation in RESOURCE_GUARDED_REVIEW_OPERATIONS
+        (operation in RESOURCE_GUARDED_HEAVY_OPERATIONS and not is_operation_exempt_from_heavy_gate("ffmpeg", operation))
         if guard_resource is None
         else bool(guard_resource)
     )
@@ -388,7 +391,7 @@ def execute_ffmpeg_with_receipt(
                     errors="replace",
                     timeout=float(timeout_s),
                     check=False,
-                    **below_normal_priority_kwargs(),
+                    **process_priority_kwargs(policy.process_priority),
                 )
             resource_guard = guard.receipt_metadata()
         else:
@@ -487,7 +490,7 @@ def execute_ffmpeg_frame_series_with_receipt(
                 errors="replace",
                 timeout=float(timeout_s),
                 check=False,
-                **below_normal_priority_kwargs(),
+                **process_priority_kwargs(policy.process_priority),
             )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ContractError(f"FFmpeg outlet execution failed: {exc}") from exc
