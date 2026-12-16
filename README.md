@@ -23,6 +23,8 @@ author approval, asset rights, a real media result or permission to publish.
 
 ## Existing canonical synthetic chain
 
+See [Using mainland China image providers for video covers](docs/cn-image-providers-quickstart.md).
+
 ```text
 video-canonical-demo --brief tests/fixtures/content-video-brief-v1/upstream-canonical/content-video-brief.v1.json --schema tests/fixtures/content-video-brief-v1/upstream-canonical/content-video-brief.v1.schema.json --research-output tests/fixtures/content-video-brief-v1/upstream-canonical/research-output.v1.json --research-schema tests/fixtures/content-video-brief-v1/upstream-canonical/research-output.v1.schema.json --output-root <new-empty-output-directory>
 ```
