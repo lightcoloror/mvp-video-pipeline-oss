@@ -1243,3 +1243,13 @@ def _safe_gateway_error(exc: Exception) -> str:
         if message in allowed or message.startswith(allowed_prefixes)
         else "shared Gateway semantic validation failed"
     )
+
+
+# Additive universal 7-capability exports (v1 contracts above untouched).
+from .universal_gateway_bridge import (  # noqa: E402,F401
+    build_multimodal_route_plan,
+    build_tts_gateway_dispatch_plan,
+    build_universal_gateway_doctor,
+    execute_mvp_universal_capability,
+    resolve_mvp_capability_route,
+)
