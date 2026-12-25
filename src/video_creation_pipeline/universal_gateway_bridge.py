@@ -139,8 +139,9 @@ def _override_mode_for_host(
     host_runtime: str | None,
     strict_local: bool,
     privacy_tier: str,
+    allow_cloud_override: bool = False,
 ) -> tuple[str | None, bool, bool]:
-    if strict_local or privacy_tier == "sensitive":
+    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
         return "local", True, False
     if not host_runtime:
         return None, False, True
@@ -159,8 +160,9 @@ def _standalone_decision(
     host_runtime: str | None,
     strict_local: bool,
     privacy_tier: str,
+    allow_cloud_override: bool = False,
 ) -> dict[str, Any]:
-    if strict_local or privacy_tier == "sensitive":
+    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
         return {
             "capability": capability,
             "effective_mode": "local",
@@ -224,6 +226,7 @@ def resolve_mvp_capability_route(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    allow_cloud_override: bool = False,
     secret_store: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve one MVP use case via MPG when installed, else standalone."""
@@ -237,12 +240,14 @@ def resolve_mvp_capability_route(
             host_runtime=host_runtime,
             strict_local=strict_local,
             privacy_tier=privacy_tier,
+            allow_cloud_override=allow_cloud_override,
         )
     override_mode, eff_strict, host_available = _override_mode_for_host(
         capability,
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
     )
     resolved_dir = Path(state_dir) if state_dir is not None else None
     r_store = router_mod.CapabilityRoutingStore(resolved_dir)
@@ -256,6 +261,7 @@ def resolve_mvp_capability_route(
         privacy_tier=privacy_tier,
         host_agent_available=host_available,
         strict_local=eff_strict,
+        allow_cloud_override=allow_cloud_override,
         override_mode=override_mode,
     )
 
@@ -315,6 +321,7 @@ def execute_mvp_universal_capability(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    allow_cloud_override: bool = False,
     authorized: bool = False,
     max_cost_usd: float = 0.0,
     transport: Any | None = None,
@@ -333,6 +340,7 @@ def execute_mvp_universal_capability(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
     )
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -358,6 +366,7 @@ def execute_mvp_universal_capability(
         privacy_tier=privacy_tier,
         host_agent_available=host_available,
         strict_local=eff_strict,
+        allow_cloud_override=allow_cloud_override,
         override_mode=override_mode,
         authorized=authorized,
         max_cost_usd=float(max_cost_usd) if max_cost_usd and max_cost_usd > 0 else 0.0,
@@ -391,6 +400,7 @@ def build_multimodal_route_plan(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    allow_cloud_override: bool = False,
     model_path: str | Path | None = None,
     prompt_version: str = "v2",
     endpoint: str | None = None,
@@ -403,10 +413,11 @@ def build_multimodal_route_plan(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
         secret_store=secret_store,
     )
     target = decision.get("dispatch_target")
-    if target == "local" or strict_local or privacy_tier == "sensitive":
+    if target == "local" or strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
         if model_path is None:
             raise ContractError("local multimodal route requires model_path")
         return build_local_multimodal_plan(
@@ -453,6 +464,7 @@ def build_tts_gateway_dispatch_plan(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    allow_cloud_override: bool = False,
     secret_store: Any | None = None,
 ) -> dict[str, Any]:
     """Map validated TTS job chunks onto explicit `online_api` or `local` dispatch targets."""
@@ -464,6 +476,7 @@ def build_tts_gateway_dispatch_plan(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        allow_cloud_override=allow_cloud_override,
         secret_store=secret_store,
     )
     target = decision.get("dispatch_target") or "local"

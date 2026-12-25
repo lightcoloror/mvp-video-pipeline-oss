@@ -92,6 +92,23 @@ def test_standalone_doctor_and_tts_dispatch(monkeypatch) -> None:
     )
     assert sens["dispatch_target"] == "local"
 
+    sens_override = resolve_mvp_capability_route(
+        "frame_review",
+        host_runtime="antigravity",
+        privacy_tier="sensitive",
+        allow_cloud_override=True,
+    )
+    assert sens_override["dispatch_target"] == "host_agent"
+
+    strict_wins = resolve_mvp_capability_route(
+        "frame_review",
+        host_runtime="antigravity",
+        privacy_tier="sensitive",
+        strict_local=True,
+        allow_cloud_override=True,
+    )
+    assert strict_wins["dispatch_target"] == "local"
+
     job = _sample_tts_job()
     local_plan = build_tts_gateway_dispatch_plan(job, strict_local=True)
     assert local_plan["schema"] == TTS_GATEWAY_DISPATCH_PLAN_SCHEMA

@@ -59,3 +59,12 @@ See ACCEPTANCE.md and PUBLIC-PROVENANCE.json for evidence and excluded scope.
 Portable metadata refs point to codex-local-governance-oss v0.1.1; exact bundle
 commit/digest and the optional native review limitation are in provenance.
 This does not distribute those optional native Owners or prove their runtime.
+
+## Universal 7-capability routing
+
+See [docs/UNIVERSAL-CAPABILITY-ROUTING.md](docs/UNIVERSAL-CAPABILITY-ROUTING.md).
+Works standalone with host-agent presets and env vars, or optionally with
+[`model-provider-gateway-oss`](https://github.com/lightcoloror/model-provider-gateway-oss)
+(`ec75a103dd595b7e1584c2584a4b3067476bbf8f`, AGPL-3.0-only). Sensitive inputs
+default to local and accept explicit `allow_cloud_override=True` opt-in
+(`strict_local=True` always forces local).
