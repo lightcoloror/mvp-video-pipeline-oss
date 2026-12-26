@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
     redact_run.add_argument("--receipt", required=True)
     redact_run.add_argument("--timeout", type=float, default=3600.0)
     redact_run.add_argument("--capture-zones", action="store_true")
+    for command in (redact_preview, redact_run):
+        command.add_argument("--optional-local-fallback", action="store_true")
+        command.add_argument("--fail-closed", action="store_true")
     redact_handoff = subparsers.add_parser(
         "redact-handoff", help="Write manual CloakFrame handoff"
     )
@@ -224,10 +227,22 @@ def main(argv: list[str] | None = None) -> int:
             payload = {"status": "valid", "schema": schema}
         elif args.command == "redact-plan":
             job = build_redaction_job(read_json_object(args.spec, "redaction spec"))
-            path = write_redaction_job(job, args.output)
-            payload = {"status": "ready", "job": str(path), "publish_allowed": False}
+            if job.get("status") == "skipped":
+                payload = job
+            else:
+                path = write_redaction_job(job, args.output)
+                payload = {
+                    "status": "ready",
+                    "job": str(path),
+                    "publish_allowed": False,
+                }
         elif args.command == "redact-preview":
-            result = preview_redaction(args.job, args.output)
+            result = preview_redaction(
+                args.job,
+                args.output,
+                optional_local_fallback=args.optional_local_fallback,
+                fail_closed=args.fail_closed,
+            )
             payload = result
         elif args.command == "redact-handoff":
             path = build_cloakframe_handoff(args.job, args.output)
@@ -242,12 +257,17 @@ def main(argv: list[str] | None = None) -> int:
                 args.receipt,
                 timeout_s=args.timeout,
                 capture_zones=args.capture_zones,
+                optional_local_fallback=args.optional_local_fallback,
+                fail_closed=args.fail_closed,
             )
-            payload = {
-                "status": receipt["status"],
-                "receipt": str(Path(args.receipt).resolve()),
-                "publish_allowed": False,
-            }
+            if receipt.get("status") == "skipped":
+                payload = receipt
+            else:
+                payload = {
+                    "status": receipt["status"],
+                    "receipt": str(Path(args.receipt).resolve()),
+                    "publish_allowed": False,
+                }
         elif args.command == "redact-adopt":
             receipt = adopt_redaction(
                 args.job,

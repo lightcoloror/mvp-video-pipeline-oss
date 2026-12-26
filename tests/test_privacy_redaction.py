@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -142,6 +144,77 @@ class PrivacyRedactionTests(unittest.TestCase):
         (self.root / "out.mp4").write_bytes(b"existing")
         with self.assertRaisesRegex(ContractError, "distinct and absent"):
             self.job(targets=["face"])
+
+    def test_optional_redaction_with_missing_model_and_mandatory_override(self) -> None:
+        self.face_model.unlink()
+        result = self.job(targets=["face"], optional_local_fallback=True)
+        self.assertEqual(
+            result,
+            {"status": "skipped", "component": "sentryblur", "reason": "missing_model"},
+        )
+        with self.assertRaises(ContractError):
+            self.job(targets=["face"], optional_local_fallback=True, fail_closed=True)
+
+    def test_environment_skip_preserves_strict_and_persisted_redaction_requirement(
+        self,
+    ) -> None:
+        ordinary_path = self.write_job(self.job(targets=["face"]))
+        strict_path = self.root / "strict-job.json"
+        write_redaction_job(self.job(targets=["face"], fail_closed=True), strict_path)
+        receipt = self.root / "receipt.json"
+        with patch.dict(os.environ, {"MVP_SKIP_OPTIONAL_LOCAL_MODELS": "1"}):
+            self.assertEqual(
+                run_redaction(ordinary_path, receipt, optional_local_fallback=True)[
+                    "reason"
+                ],
+                "disabled_by_environment",
+            )
+            with self.assertRaisesRegex(
+                ContractError, "disabled and redaction is required"
+            ):
+                run_redaction(ordinary_path, receipt)
+            with self.assertRaisesRegex(
+                ContractError, "disabled and redaction is required"
+            ):
+                run_redaction(strict_path, receipt, optional_local_fallback=True)
+        self.assertFalse(receipt.exists())
+        self.assertFalse((self.root / "out.mp4").exists())
+
+    def test_dependency_failure_skips_optional_only_and_promotes_no_output(
+        self,
+    ) -> None:
+        job_path = self.write_job(self.job(targets=["face"]))
+        preview = self.root / "preview.mp4"
+        receipt = self.root / "receipt.json"
+        runtime_failure = CompletedProcess(
+            [],
+            78,
+            stdout="",
+            stderr="VIDEO_CREATION_SENTRYBLUR_DEPENDENCY_UNAVAILABLE\n",
+        )
+        with patch(
+            "video_creation_pipeline.privacy_redaction.subprocess.run",
+            return_value=runtime_failure,
+        ):
+            self.assertEqual(
+                preview_redaction(job_path, preview, optional_local_fallback=True)[
+                    "reason"
+                ],
+                "missing_runtime_dependency",
+            )
+            self.assertEqual(
+                run_redaction(job_path, receipt, optional_local_fallback=True)[
+                    "reason"
+                ],
+                "missing_runtime_dependency",
+            )
+            with self.assertRaisesRegex(ContractError, "missing_runtime_dependency"):
+                run_redaction(
+                    job_path, receipt, optional_local_fallback=True, fail_closed=True
+                )
+        self.assertFalse(preview.exists())
+        self.assertFalse(receipt.exists())
+        self.assertFalse((self.root / "out.mp4").exists())
 
     def test_model_and_executable_hash_drift_fail_closed(self) -> None:
         job = self.job(targets=["face"])

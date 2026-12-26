@@ -128,6 +128,7 @@
       }
     },
     "execution_policy": {"$ref": "#/$defs/executionPolicy"},
+    "fail_closed": {"const": true},
     "job_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
   },
   "$defs": {

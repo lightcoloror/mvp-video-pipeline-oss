@@ -77,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     faces.add_argument("--source", required=True)
     faces.add_argument("--model", required=True)
     faces.add_argument("--sample-interval-s", type=float, default=0.5)
+    faces.add_argument("--optional-local-fallback", action="store_true")
     faces.add_argument("--minimum-confidence", type=float, default=0.5)
     faces.add_argument("--output", required=True)
 
@@ -195,7 +196,10 @@ def _run(args: argparse.Namespace) -> dict[str, object]:
             args.model,
             sample_interval_s=args.sample_interval_s,
             minimum_confidence=args.minimum_confidence,
+            optional_local_fallback=args.optional_local_fallback,
         )
+        if evidence.get("status") == "skipped":
+            return evidence
         path = write_smart_reframe_evidence(evidence, args.output)
         return _written("face_evidence_ready", path, evidence["evidence_sha256"])
     if args.command == "detect-faces-haar":

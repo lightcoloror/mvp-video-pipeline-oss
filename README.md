@@ -68,3 +68,51 @@ Works standalone with host-agent presets and env vars, or optionally with
 (`ec75a103dd595b7e1584c2584a4b3067476bbf8f`, AGPL-3.0-only). Sensitive inputs
 default to local and accept explicit `allow_cloud_override=True` opt-in
 (`strict_local=True` always forces local).
+
+
+## Zero local model capabilities
+
+These routes work without locally installed inference weights. Media execution
+requires FFmpeg and ffprobe. Install any separately documented runtime required
+by the route you choose.
+
+- Build and validate briefs, edit plans, visual routes, and execution receipts
+  from supplied inputs or synthetic fixtures.
+- Trim, concatenate, crop, resize, and composite media from an explicit edit
+  plan. Mix supplied audio and render supplied subtitles.
+- Plan reframing from supplied observations or explicit subject hints, and
+  render an approved crop candidate.
+- Inspect media metadata, run technical QA, and package candidate artifacts for
+  manual review. The canonical synthetic chain above exercises these stages with
+  fixture inputs.
+- Route selected evidence, audio, text, and image tasks through the universal
+  gateway when a configured provider and the corresponding authorization are
+  available. See [Universal 7-capability routing](docs/UNIVERSAL-CAPABILITY-ROUTING.md).
+
+### Optional local vision components
+
+| Component | Requires | When skipped |
+| --- | --- | --- |
+| RVM background matting | Pinned external source, RVM weights, and its PyTorch runtime | No background plan or processed candidate is produced. |
+| MediaPipe face detection | A local face model and the MediaPipe and OpenCV runtimes | No face evidence is produced. Evidence-driven reframing can still use supplied observations. |
+| SentryBlur face and plate redaction | SentryBlur, its pinned detector weights, and its ONNX runtime. Face detection uses InsightFace. | An explicitly optional redaction attempt produces no redacted output or success receipt. |
+
+Pass `optional_local_fallback=True` in Python to skip known missing local
+weights or dependencies. Use `--optional-local-fallback` for background
+`build-plan` and `execute`, reframe `detect-faces`, and privacy `redact-preview`
+and `redact-run`. For privacy `redact-plan` set `"optional_local_fallback": true`
+in the JSON spec. Redaction is strict by default. Opt in separately at each
+redaction stage that may be skipped.
+
+Set `MVP_SKIP_OPTIONAL_LOCAL_MODELS=1` to disable RVM, MediaPipe, and explicitly
+optional SentryBlur calls even when their runtimes are available. A skipped call
+returns `{"status":"skipped","component":"rvm","reason":"disabled_by_environment"}`
+or the corresponding component and reason. Callers should branch on `status`
+before consuming a plan, evidence artifact, or receipt.
+
+For required privacy redaction, set `fail_closed=True` in Python,
+`"fail_closed": true` in the plan spec, or `--fail-closed` on preview or run.
+A plan's explicit requirement is hash-bound and takes precedence over all
+fallback settings. If automatic redaction is disabled or unavailable, the
+required operation raises an error. Treat every skip as unredacted media. Existing
+rescan, adoption, and review gates still apply to redaction candidates.

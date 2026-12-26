@@ -133,6 +133,54 @@ class BackgroundProcessingTests(unittest.TestCase):
         self.assertFalse(report["checks"]["ffmpeg_available"])
         self.assertFalse(report["checks"]["ffprobe_available"])
 
+    def test_optional_rvm_skips_missing_weights_and_runtime(self) -> None:
+        for check, reason in (
+            ("model_exists", "missing_model"),
+            ("runtime_imports_ready", "missing_runtime_dependency"),
+        ):
+            with (
+                self.subTest(check=check),
+                patch.object(
+                    background,
+                    "background_processing_doctor",
+                    return_value={
+                        "status": "blocked_runtime_unavailable",
+                        "checks": {check: False},
+                    },
+                ),
+            ):
+                self.assertEqual(
+                    build_background_processing_plan(
+                        self.source,
+                        self.root / "out.mp4",
+                        self.provider,
+                        self.model,
+                        self.runtime,
+                        mode="blur",
+                        device="cpu",
+                        optional_local_fallback=True,
+                    ),
+                    {"status": "skipped", "component": "rvm", "reason": reason},
+                )
+
+    def test_optional_rvm_execution_skips_missing_model_from_existing_plan(
+        self,
+    ) -> None:
+        with self._plan_patches():
+            plan = self._build_plan("blur", self.root / "out.mp4")
+            plan_path = write_background_processing_contract(
+                plan, self.root / "plan.json"
+            )
+            self.model.unlink()
+            work = self.root / "work"
+            receipt = self.root / "receipt.json"
+            result = background.execute_background_processing(
+                plan_path, work, receipt, optional_local_fallback=True
+            )
+        self.assertEqual(result["reason"], "missing_model")
+        self.assertFalse(work.exists())
+        self.assertFalse(receipt.exists())
+
     def _build_plan(
         self,
         mode: str,

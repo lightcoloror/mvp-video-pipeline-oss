@@ -16,6 +16,7 @@ from .contract_io import (
 )
 from .errors import ContractError
 from .execution_receipts import probe_media_metadata
+from .optional_local_models import optional_local_models_disabled, skipped_local_model
 from .reframe_tracking import track_sampled_subjects
 
 SMART_REFRAME_EVIDENCE_SCHEMA = "video_creation_pipeline.smart_reframe_evidence.v1"
@@ -157,10 +158,15 @@ def detect_faces_with_mediapipe(
     *,
     sample_interval_s: float = 0.5,
     minimum_confidence: float = 0.5,
+    optional_local_fallback: bool = False,
 ) -> dict[str, Any]:
+    if optional_local_models_disabled():
+        return skipped_local_model("mediapipe", "disabled_by_environment")
     media = _media_path(source_media_path)
     model = Path(model_path).expanduser().resolve()
     if not model.is_file():
+        if optional_local_fallback:
+            return skipped_local_model("mediapipe", "missing_model")
         raise ContractError(f"MediaPipe face detector model not found: {model}")
     if sample_interval_s <= 0:
         raise ContractError("face detector sample interval must be positive")
@@ -169,7 +175,9 @@ def detect_faces_with_mediapipe(
         import mediapipe as mp
         from mediapipe.tasks import python
         from mediapipe.tasks.python import vision
-    except ImportError as exc:
+    except (ImportError, OSError) as exc:
+        if optional_local_fallback:
+            return skipped_local_model("mediapipe", "missing_runtime_dependency")
         raise ContractError(
             f"optional MediaPipe runtime is unavailable: {exc}"
         ) from exc

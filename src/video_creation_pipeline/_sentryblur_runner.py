@@ -17,6 +17,10 @@ def _write_marker(prefix: str, payload: dict[str, Any]) -> None:
     print(prefix + json.dumps(payload, sort_keys=True), flush=True)
 
 
+class _ProviderUnavailable(RuntimeError):
+    pass
+
+
 def _configure_provider_audit(*, gpu_requested: bool) -> str:
     import onnxruntime as ort
 
@@ -27,7 +31,9 @@ def _configure_provider_audit(*, gpu_requested: bool) -> str:
             ort.preload_dlls(directory="")
             preloaded = True
         except Exception as exc:
-            raise RuntimeError(f"failed to preload CUDA/cuDNN runtime: {exc}") from exc
+            raise _ProviderUnavailable(
+                f"failed to preload CUDA/cuDNN runtime: {exc}"
+            ) from exc
 
     available = list(ort.get_available_providers())
     _write_marker(
@@ -40,7 +46,9 @@ def _configure_provider_audit(*, gpu_requested: bool) -> str:
         },
     )
     if requested not in available:
-        raise RuntimeError(f"requested execution provider is unavailable: {requested}")
+        raise _ProviderUnavailable(
+            f"requested execution provider is unavailable: {requested}"
+        )
 
     return requested
 
@@ -174,8 +182,15 @@ def main() -> None:
         _provider_doctor()
         return
 
-    requested = _configure_provider_audit(gpu_requested="--gpu" in sys.argv[1:])
-    _install_detector_audit(requested)
+    try:
+        requested = _configure_provider_audit(gpu_requested="--gpu" in sys.argv[1:])
+        _install_detector_audit(requested)
+        import sentryblur.cli as sentryblur_cli
+    except (ImportError, OSError, _ProviderUnavailable) as exc:
+        print("VIDEO_CREATION_SENTRYBLUR_DEPENDENCY_UNAVAILABLE", file=sys.stderr)
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(78) from exc
+
     capture_path = os.environ.get(CAPTURE_PATH_ENV)
     capture_target = os.environ.get(CAPTURE_TARGET_ENV)
     capture: tuple[list[dict[str, Any]], Path] | None = None
@@ -186,8 +201,6 @@ def main() -> None:
             target=capture_target,
             output_path=Path(capture_path).expanduser().resolve(),
         )
-    import sentryblur.cli as sentryblur_cli
-
     sentryblur_cli._open_file = lambda _path: None
     if capture is None:
         sentryblur_cli.cli(prog_name="sentryblur")

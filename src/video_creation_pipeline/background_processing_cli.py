@@ -46,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan.add_argument("--blur-steps", type=int, default=2)
     plan.add_argument("--seq-chunk", type=int, default=4)
     plan.add_argument("--downsample-ratio", type=float)
+    plan.add_argument("--optional-local-fallback", action="store_true")
     plan.add_argument("--output", type=Path, required=True)
 
     execute = commands.add_parser(
@@ -54,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("--plan", type=Path, required=True)
     execute.add_argument("--work-dir", type=Path, required=True)
     execute.add_argument("--receipt", type=Path, required=True)
+    execute.add_argument("--optional-local-fallback", action="store_true")
     execute.add_argument("--timeout-s", type=float, default=900.0)
 
     validate = commands.add_parser(
@@ -88,7 +90,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 blur_steps=args.blur_steps,
                 seq_chunk=args.seq_chunk,
                 downsample_ratio=args.downsample_ratio,
+                optional_local_fallback=args.optional_local_fallback,
             )
+            if payload.get("status") == "skipped":
+                print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+                return 0
             output = write_background_processing_contract(payload, args.output)
             payload = {
                 "status": "plan_written",
@@ -102,7 +108,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.work_dir,
                 args.receipt,
                 timeout_s=args.timeout_s,
+                optional_local_fallback=args.optional_local_fallback,
             )
+            if receipt.get("status") == "skipped":
+                print(json.dumps(receipt, ensure_ascii=False, sort_keys=True))
+                return 0
             payload = {
                 "status": "candidate_written",
                 "artifact": str(Path(args.receipt).expanduser().resolve()),

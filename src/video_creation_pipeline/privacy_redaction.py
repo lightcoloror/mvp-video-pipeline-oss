@@ -32,6 +32,11 @@ from .execution_receipts import (
     validate_ffmpeg_execution_receipt,
     write_execution_contract,
 )
+from .optional_local_models import (
+    OptionalLocalModelUnavailable,
+    optional_local_models_disabled,
+    skipped_local_model,
+)
 
 JOB_SCHEMA = "video_creation_pipeline.privacy_redaction_job.v1"
 RECEIPT_SCHEMA = "video_creation_pipeline.privacy_redaction_receipt.v1"
@@ -68,7 +73,19 @@ _EXECUTION_POLICY = {
 }
 
 
-def build_redaction_job(spec: dict[str, Any]) -> dict[str, Any]:
+def build_redaction_job(
+    spec: dict[str, Any],
+    *,
+    optional_local_fallback: bool = False,
+    fail_closed: bool = False,
+) -> dict[str, Any]:
+    for flag in ("optional_local_fallback", "fail_closed"):
+        if flag in spec and not isinstance(spec[flag], bool):
+            raise ContractError(f"redaction {flag} must be boolean")
+    fail_closed = fail_closed or spec.get("fail_closed", False)
+    optional = (
+        optional_local_fallback or spec.get("optional_local_fallback", False)
+    ) and not fail_closed
     mode = str(spec.get("mode") or "").strip()
     if mode not in {"mask_all", "preserve_authorized_subject"}:
         raise ContractError(
@@ -108,11 +125,31 @@ def build_redaction_job(spec: dict[str, Any]) -> dict[str, Any]:
         }
     )
 
-    tool = _optional_file(spec.get("sentryblur_executable"))
-    model_root = _optional_directory(spec.get("sentryblur_model_root"))
-    if route == "sentryblur_cli" and model_root is None:
-        raise ContractError("SentryBlur model root is required for automatic redaction")
-    model_manifest = _build_model_manifest(spec, targets, route, model_root)
+    if route == "sentryblur_cli" and optional_local_models_disabled():
+        if optional:
+            return skipped_local_model("sentryblur", "disabled_by_environment")
+        raise ContractError("SentryBlur is disabled and redaction is required")
+    try:
+        tool = _optional_file(spec.get("sentryblur_executable"))
+        if route == "sentryblur_cli" and tool is None:
+            raise OptionalLocalModelUnavailable(
+                "SentryBlur executable is required for automatic redaction"
+            )
+    except OptionalLocalModelUnavailable:
+        if route != "sentryblur_cli" or not optional:
+            raise
+        return skipped_local_model("sentryblur", "missing_runtime_dependency")
+    try:
+        model_root = _optional_directory(spec.get("sentryblur_model_root"))
+        if route == "sentryblur_cli" and model_root is None:
+            raise OptionalLocalModelUnavailable(
+                "SentryBlur model root is required for automatic redaction"
+            )
+        model_manifest = _build_model_manifest(spec, targets, route, model_root)
+    except OptionalLocalModelUnavailable:
+        if route != "sentryblur_cli" or not optional:
+            raise
+        return skipped_local_model("sentryblur", "missing_model")
     model_hash = _model_manifest_hash(model_manifest) if model_manifest else None
     model_root_hash = _directory_manifest_hash(model_root) if model_root else None
     supplied_model_hash = str(spec.get("sentryblur_model_hash") or "").strip()
@@ -120,9 +157,6 @@ def build_redaction_job(spec: dict[str, Any]) -> dict[str, Any]:
         raise ContractError(
             "SentryBlur supplied model hash does not match model manifest"
         )
-    if route == "sentryblur_cli" and tool is None:
-        raise ContractError("SentryBlur executable is required for automatic redaction")
-
     cloakframe_tool = _optional_file(spec.get("cloakframe_executable"))
     job: dict[str, Any] = {
         "schema": JOB_SCHEMA,
@@ -151,6 +185,8 @@ def build_redaction_job(spec: dict[str, Any]) -> dict[str, Any]:
         "parameters": params,
         "execution_policy": dict(_EXECUTION_POLICY),
     }
+    if fail_closed:
+        job["fail_closed"] = True
     job["job_sha256"] = payload_sha256(job, "job_sha256")
     validate_redaction_job(job)
     return job
@@ -191,6 +227,8 @@ def validate_redaction_job(
     sentryblur = dict(job["sentryblur"])
     models = list(sentryblur.get("models") or [])
     for row in models:
+        if not Path(row["artifact"]["path"]).is_file():
+            raise OptionalLocalModelUnavailable("missing_model")
         validate_artifact_reference(
             row["artifact"], f"SentryBlur {row['target']} model"
         )
@@ -202,7 +240,7 @@ def validate_redaction_job(
             raise ContractError("SentryBlur accepts only face and plate targets")
         executable = str(sentryblur.get("executable") or "")
         if not executable or not Path(executable).is_file():
-            raise ContractError("SentryBlur executable is missing")
+            raise OptionalLocalModelUnavailable("missing_runtime_dependency")
         if file_sha256(executable) != sentryblur.get("executable_sha256"):
             raise ContractError("SentryBlur executable hash drifted")
         if not _HEX_SHA256.fullmatch(str(sentryblur.get("model_hash") or "")):
@@ -211,7 +249,7 @@ def validate_redaction_job(
             raise ContractError("SentryBlur model manifest does not cover every target")
         model_root = Path(str(sentryblur.get("model_root") or "")).resolve()
         if not model_root.is_dir():
-            raise ContractError("SentryBlur model root is missing")
+            raise OptionalLocalModelUnavailable("missing_model")
         for row in models:
             model_path = Path(str(row["artifact"]["path"])).resolve()
             if not model_path.is_relative_to(model_root):
@@ -264,15 +302,49 @@ def build_cloakframe_handoff(job_path: str | Path, output_path: str | Path) -> P
     return atomic_write_json(payload, output_path)
 
 
+def _redaction_skip(
+    job: dict[str, Any],
+    *,
+    optional_local_fallback: bool,
+    fail_closed: bool,
+) -> tuple[bool, dict[str, str] | None]:
+    unavailable = None
+    try:
+        validate_redaction_job(job)
+    except OptionalLocalModelUnavailable as exc:
+        unavailable = exc
+    automatic = job["parameters"]["execution_route"] == "sentryblur_cli"
+    optional = (
+        automatic
+        and optional_local_fallback
+        and not (fail_closed or job.get("fail_closed"))
+    )
+    if unavailable is not None:
+        if not optional:
+            raise unavailable
+        return optional, skipped_local_model("sentryblur", str(unavailable))
+    if automatic and optional_local_models_disabled():
+        if not optional:
+            raise ContractError("SentryBlur is disabled and redaction is required")
+        return optional, skipped_local_model("sentryblur", "disabled_by_environment")
+    return optional, None
+
+
 def preview_redaction(
     job_path: str | Path,
     output_path: str | Path,
     *,
     timeout_s: float = 300,
+    optional_local_fallback: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     source_job = Path(job_path).expanduser().resolve()
     job = read_json_object(source_job, "redaction job")
-    validate_redaction_job(job)
+    optional, skipped = _redaction_skip(
+        job, optional_local_fallback=optional_local_fallback, fail_closed=fail_closed
+    )
+    if skipped is not None:
+        return skipped
     route = job["parameters"]["execution_route"]
     if route == "blocked_unsupported_solid":
         raise ContractError("solid redaction is unsupported by the selected tools")
@@ -335,9 +407,11 @@ def preview_redaction(
             "model_cache_unchanged": True,
             "provider_audit": _merge_provider_audits(provider_audits),
         }
-    except Exception:
+    except Exception as exc:
         for path in created + preview_paths:
             _remove(path)
+        if optional and isinstance(exc, OptionalLocalModelUnavailable):
+            return skipped_local_model("sentryblur", str(exc))
         raise
 
 
@@ -347,10 +421,16 @@ def run_redaction(
     *,
     timeout_s: float = 3600,
     capture_zones: bool = False,
+    optional_local_fallback: bool = False,
+    fail_closed: bool = False,
 ) -> dict[str, Any]:
     source_job = Path(job_path).expanduser().resolve()
     job = read_json_object(source_job, "redaction job")
-    validate_redaction_job(job)
+    optional, skipped = _redaction_skip(
+        job, optional_local_fallback=optional_local_fallback, fail_closed=fail_closed
+    )
+    if skipped is not None:
+        return skipped
     route = job["parameters"]["execution_route"]
     if route == "blocked_unsupported_solid":
         raise ContractError("solid redaction is unsupported by the selected tools")
@@ -475,10 +555,12 @@ def run_redaction(
         )
         atomic_write_json(receipt, receipt_path)
         return receipt
-    except Exception:
+    except Exception as exc:
         _remove(output)
         for sidecar in success_sidecars:
             _remove(sidecar)
+        if optional and isinstance(exc, OptionalLocalModelUnavailable):
+            return skipped_local_model("sentryblur", str(exc))
         raise
     finally:
         for staged in work:
@@ -833,7 +915,7 @@ def _run(
         environment[_CAPTURE_PATH_ENV] = str(capture_path.resolve())
         environment[_CAPTURE_TARGET_ENV] = capture_target
     try:
-        return subprocess.run(
+        result = subprocess.run(
             command,
             capture_output=True,
             text=True,
@@ -842,8 +924,19 @@ def _run(
             check=False,
             env=environment,
         )
+    except FileNotFoundError as exc:
+        raise OptionalLocalModelUnavailable("missing_runtime_dependency") from exc
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ContractError(f"third-party redaction execution failed: {exc}") from exc
+    if (
+        len(command) > 1
+        and Path(command[1]).name == "_sentryblur_runner.py"
+        and result.returncode == 78
+        and "VIDEO_CREATION_SENTRYBLUR_DEPENDENCY_UNAVAILABLE"
+        in (result.stderr or "").splitlines()
+    ):
+        raise OptionalLocalModelUnavailable("missing_runtime_dependency")
+    return result
 
 
 def _redaction_environment(
@@ -1383,15 +1476,19 @@ def _build_model_manifest(
     if route != "sentryblur_cli":
         return []
     supplied = spec.get("sentryblur_models")
-    if not isinstance(supplied, dict):
-        raise ContractError(
+    if supplied is None:
+        raise OptionalLocalModelUnavailable(
             "automatic redaction requires explicit SentryBlur model files"
         )
+    if not isinstance(supplied, dict):
+        raise ContractError("SentryBlur model files must be an object keyed by target")
     manifest = []
     for target in targets:
         path = _optional_file(supplied.get(target))
         if path is None:
-            raise ContractError(f"SentryBlur {target} model file is required")
+            raise OptionalLocalModelUnavailable(
+                f"SentryBlur {target} model file is required"
+            )
         if model_root is None or not path.is_relative_to(model_root):
             raise ContractError(
                 f"SentryBlur {target} model file must be inside the model root"
@@ -1481,7 +1578,9 @@ def _optional_file(value: Any) -> Path | None:
         return None
     path = Path(str(value)).expanduser().resolve()
     if not path.is_file():
-        raise ContractError(f"required third-party file not found: {path}")
+        raise OptionalLocalModelUnavailable(
+            f"required third-party file not found: {path}"
+        )
     return path
 
 
@@ -1490,7 +1589,9 @@ def _optional_directory(value: Any) -> Path | None:
         return None
     path = Path(str(value)).expanduser().resolve()
     if not path.is_dir():
-        raise ContractError(f"required third-party directory not found: {path}")
+        raise OptionalLocalModelUnavailable(
+            f"required third-party directory not found: {path}"
+        )
     return path
 
 

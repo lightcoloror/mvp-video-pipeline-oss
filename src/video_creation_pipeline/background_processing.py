@@ -30,6 +30,11 @@ from .execution_receipts import (
     resolve_media_tool,
     validate_ffmpeg_execution_receipt,
 )
+from .optional_local_models import (
+    OptionalLocalModelUnavailable,
+    optional_local_models_disabled,
+    skipped_local_model,
+)
 
 BACKGROUND_PROCESSING_PLAN_SCHEMA = (
     "video_creation_pipeline.background_processing_plan.v1"
@@ -159,7 +164,10 @@ def build_background_processing_plan(
     blur_steps: int = 2,
     seq_chunk: int = 4,
     downsample_ratio: float | None = None,
+    optional_local_fallback: bool = False,
 ) -> dict[str, Any]:
+    if optional_local_models_disabled():
+        return skipped_local_model("rvm", "disabled_by_environment")
     source = Path(source_video_path).expanduser().resolve()
     output = Path(output_video_path).expanduser().resolve()
     source_root = Path(provider_source_root).expanduser().resolve()
@@ -170,6 +178,17 @@ def build_background_processing_plan(
     _validate_output_extension(output, normalized_mode)
     if source == output:
         raise ContractError("background processing cannot overwrite its source")
+    doctor = background_processing_doctor(
+        source_root,
+        model,
+        runtime_dependencies,
+        device=normalized_device,
+    )
+    if doctor.get("status") != "ready":
+        reason = _rvm_unavailable_reason(doctor)
+        if optional_local_fallback and reason is not None:
+            return skipped_local_model("rvm", reason)
+        raise ContractError("background processing runtime is not ready")
     source_summary = _video_summary(probe_media_metadata(source))
     if source_summary["width"] % 2 or source_summary["height"] % 2:
         raise ContractError("background processing v1 requires even video dimensions")
@@ -186,14 +205,6 @@ def build_background_processing_plan(
         else _ratio(downsample_ratio)
     )
     chunk = _bounded_int(seq_chunk, "RVM sequence chunk", 1, 16)
-    doctor = background_processing_doctor(
-        source_root,
-        model,
-        runtime_dependencies,
-        device=normalized_device,
-    )
-    if doctor.get("status") != "ready":
-        raise ContractError("background processing runtime is not ready")
     background = _background_spec(
         normalized_mode,
         background_image_path=background_image_path,
@@ -238,6 +249,33 @@ def build_background_processing_plan(
     return plan
 
 
+def _rvm_unavailable_reason(doctor: dict[str, Any]) -> str | None:
+    checks = doctor.get("checks", {})
+    if checks.get("model_exists") is False:
+        return "missing_model"
+    if any(
+        checks.get(key) is False
+        for key in ("source_root_exists", "runtime_dependencies_exist")
+    ):
+        return "missing_runtime_dependency"
+    if any(
+        checks.get(key) is False
+        for key in (
+            "source_commit_matches",
+            "tracked_source_clean",
+            "source_files_match",
+            "model_sha256_matches",
+        )
+    ):
+        return None
+    if (
+        checks.get("runtime_imports_ready") is False
+        or checks.get("device_ready") is False
+    ):
+        return "missing_runtime_dependency"
+    return None
+
+
 def validate_background_processing_plan(plan: dict[str, Any]) -> None:
     _validate_schema(
         plan,
@@ -277,9 +315,10 @@ def validate_background_processing_plan(plan: dict[str, Any]) -> None:
         raise ContractError("background frame contract drifted")
     provider = _object(plan.get("provider"))
     source_root = Path(str(provider.get("source_root") or "")).expanduser().resolve()
-    model_path = validate_artifact_reference(
-        _object(provider.get("model")), "RVM model"
-    )
+    model = _object(provider.get("model"))
+    if not Path(model["path"]).is_file():
+        raise OptionalLocalModelUnavailable("missing_model")
+    model_path = validate_artifact_reference(model, "RVM model")
     runtime_dependencies = (
         Path(str(provider.get("runtime_dependencies_path") or ""))
         .expanduser()
@@ -291,6 +330,9 @@ def validate_background_processing_plan(plan: dict[str, Any]) -> None:
         runtime_dependencies,
         device=str(provider.get("device") or ""),
     )
+    reason = _rvm_unavailable_reason(doctor)
+    if reason is not None:
+        raise OptionalLocalModelUnavailable(reason)
     expected_provider = _provider_snapshot(
         doctor,
         seq_chunk=_bounded_int(provider.get("seq_chunk"), "RVM sequence chunk", 1, 16),
@@ -315,10 +357,18 @@ def execute_background_processing(
     receipt_path: str | Path,
     *,
     timeout_s: float = 900.0,
+    optional_local_fallback: bool = False,
 ) -> dict[str, Any]:
+    if optional_local_models_disabled():
+        return skipped_local_model("rvm", "disabled_by_environment")
     plan_file = Path(plan_path).expanduser().resolve()
     plan = read_json_object(plan_file, "background processing plan")
-    validate_background_processing_plan(plan)
+    try:
+        validate_background_processing_plan(plan)
+    except OptionalLocalModelUnavailable as exc:
+        if not optional_local_fallback:
+            raise
+        return skipped_local_model("rvm", str(exc))
     source = validate_artifact_reference(
         _object(plan.get("source_video")), "background source video"
     )
