@@ -8,7 +8,9 @@ from pathlib import Path
 from .errors import ContractError
 from .gateway_consumer import (
     build_gateway_doctor_report,
+    execute_mvp_universal_capability,
     project_gateway_result,
+    resolve_mvp_capability_route,
     run_gateway_loopback,
     verify_gateway_bundle,
 )
@@ -52,6 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify.add_argument("--gateway-root", required=True)
     verify.add_argument("--bundle-root", required=True)
+    route = commands.add_parser("universal-resolve", help="Resolve a universal capability without executing it")
+    _add_universal_arguments(route)
+
+    run = commands.add_parser("universal-run", help="Execute or hand off a universal capability")
+    _add_universal_arguments(run)
+    run.add_argument("--output-dir", required=True)
+    run.add_argument("--instruction", default="")
+    run.add_argument("--artifact", action="append", default=[])
     return parser
 
 
@@ -82,6 +92,27 @@ def main(argv: list[str] | None = None) -> int:
                 fact_assertions=_read_fact_assertions(args.fact_assertions),
             )
             exit_code = 0 if payload["status"] == "completed_candidate_only" else 2
+        elif args.command in ("universal-resolve", "universal-run"):
+            options = {
+                "state_dir": args.state_dir,
+                "host_runtime": args.host_runtime,
+                "strict_local": args.strict_local,
+                "privacy_tier": args.privacy_tier,
+                "biometric_data": args.biometric_data,
+                "allow_cloud_override": args.allow_cloud_override,
+                "authorized": args.authorized,
+                "max_cost_usd": args.max_cost_usd,
+            }
+            if args.override_mode is not None:
+                options["override_mode"] = args.override_mode
+            if args.command == "universal-resolve":
+                payload = resolve_mvp_capability_route(args.use_case, **options)
+            else:
+                payload = execute_mvp_universal_capability(
+                    args.use_case, prompt_text=args.instruction, artifact_paths=args.artifact,
+                    output_dir=args.output_dir, **options,
+                )
+            exit_code = payload["exit_code"]
         else:
             payload = verify_gateway_bundle(args.gateway_root, args.bundle_root)
             exit_code = 0
@@ -97,6 +128,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
     return exit_code
+
+
+def _add_universal_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--use-case", required=True)
+    parser.add_argument("--state-dir")
+    parser.add_argument("--host-runtime")
+    parser.add_argument("--strict-local", action="store_true")
+    parser.add_argument("--privacy-tier", choices=("public", "synthetic", "sensitive"), default="public")
+    parser.add_argument("--biometric-data", action="store_true")
+    parser.add_argument("--allow-cloud-override", action="store_true")
+    parser.add_argument("--override-mode", choices=("local", "host_agent", "online_api"))
+    parser.add_argument("--authorized", action="store_true")
+    parser.add_argument("--max-cost-usd", type=float)
 
 
 def _add_projection_arguments(parser: argparse.ArgumentParser) -> None:

@@ -1,4 +1,4 @@
-"""Sanitized universal 7-capability host-agent-first gateway bridge for MVP OSS.
+"""Universal 7-capability gateway bridge for the MVP video pipeline.
 
 Works in two modes without modifying existing v1 `gateway_consumer.py` contracts:
   1. Standalone mode (no extra package): resolves the 6 host presets
@@ -11,8 +11,10 @@ Works in two modes without modifying existing v1 `gateway_consumer.py` contracts
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterable
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -133,90 +135,130 @@ def normalize_mvp_capability(use_case_or_capability: str) -> str:
     return MVP_USE_CASE_TO_CAPABILITY[key]
 
 
-def _override_mode_for_host(
-    capability: str,
-    *,
-    host_runtime: str | None,
-    strict_local: bool,
-    privacy_tier: str,
-    allow_cloud_override: bool = False,
-) -> tuple[str | None, bool, bool]:
-    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
-        return "local", True, False
+_ROUTING_MODES = ("local", "host_agent", "online_api")
+_ROUTE_FIELDS = ("local_first_recommended", "privacy_advisory", "cloud_override_active", "detail")
+
+
+@dataclass
+class _RoutingSnapshot:
+    state_dir: Path
+    document: dict[str, Any]
+
+    def load(self) -> dict[str, Any]:
+        return self.document
+
+
+def _host_preset(host_runtime: str | None) -> str | None:
     if not host_runtime:
-        return None, False, True
-    runtime_key = str(host_runtime).strip().lower()
-    if runtime_key not in _STANDALONE_HOST_SLOTS:
-        raise ContractError(f"unsupported host_runtime preset: {host_runtime}")
-    if runtime_key == "strict_local":
-        return "local", True, False
-    mode = _STANDALONE_HOST_SLOTS[runtime_key][capability]
-    return mode, False, runtime_key != "headless_online"
-
-
-def _standalone_decision(
-    capability: str,
-    *,
-    host_runtime: str | None,
-    strict_local: bool,
-    privacy_tier: str,
-    allow_cloud_override: bool = False,
-) -> dict[str, Any]:
-    if strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
-        return {
-            "capability": capability,
-            "effective_mode": "local",
-            "status": "ready",
-            "reason": "privacy_requires_local",
-            "dispatch_target": "local",
-            "exit_code": 0,
-            "provider_id": None,
-            "preset_id": None,
-            "backend": "standalone",
-        }
-    preset = str(host_runtime or "antigravity").strip().lower()
+        return None
+    preset = host_runtime.strip().lower()
     if preset not in _STANDALONE_HOST_SLOTS:
         raise ContractError(f"unsupported host_runtime preset: {host_runtime}")
-    mode = _STANDALONE_HOST_SLOTS[preset][capability]
-    env_providers = [
-        pid for pid, env_name in STANDALONE_ENV_VARS.items() if os.environ.get(env_name, "").strip()
-    ]
-    if mode == "host_agent":
-        return {
-            "capability": capability,
-            "effective_mode": "host_agent",
-            "status": "ready",
-            "reason": None,
-            "dispatch_target": "host_agent",
-            "exit_code": EXIT_AWAITING_HOST_AGENT,
-            "provider_id": None,
-            "preset_id": None,
-            "backend": "standalone",
-        }
-    if mode == "local":
-        return {
-            "capability": capability,
-            "effective_mode": "local",
-            "status": "ready",
-            "reason": None,
-            "dispatch_target": "local",
-            "exit_code": 0,
-            "provider_id": None,
-            "preset_id": None,
-            "backend": "standalone",
-        }
-    ready = bool(env_providers)
-    return {
+    return preset
+
+
+def _routing_context(
+    router: Any,
+    state_dir: str | Path | None,
+    capability: str,
+    host_runtime: str | None,
+    *,
+    sensitive: bool,
+) -> tuple[Any, str]:
+    store = router.CapabilityRoutingStore(Path(state_dir) if state_dir is not None else None)
+    preset = _host_preset(host_runtime)
+    document = store.load()
+    if preset is None:
+        return _RoutingSnapshot(store.state_dir, document), document["host_agent_preset"]
+
+    # Apply a requested runtime without rewriting persisted bindings.
+    slot = document["slots"][capability]
+    if not sensitive or (slot["mode"] != "local" and preset != document["host_agent_preset"]):
+        slot["mode"] = router.HOST_AGENT_PRESETS[preset]["slot_modes"][capability]
+    document["host_agent_preset"] = preset
+    document["routing_revision"] = router.routing_revision(document)
+    return _RoutingSnapshot(store.state_dir, document), preset
+
+
+def _standalone_route(
+    capability: str,
+    *,
+    host_runtime: str | None,
+    strict_local: bool,
+    privacy_tier: str,
+    biometric_data: bool,
+    allow_cloud_override: bool,
+    override_mode: str | None,
+    authorized: bool,
+    max_cost_usd: float | None,
+) -> dict[str, Any]:
+    if privacy_tier not in ("public", "synthetic", "sensitive"):
+        raise ValueError(f"unsupported privacy_tier: {privacy_tier}")
+    if override_mode is not None and override_mode not in _ROUTING_MODES:
+        raise ValueError(f"unsupported override_mode: {override_mode}")
+    preset = _host_preset(host_runtime) or "antigravity"
+    strict_local = strict_local or preset == "strict_local"
+    sensitive = biometric_data or privacy_tier == "sensitive"
+    cloud_override = allow_cloud_override and sensitive and not strict_local
+    slot_mode = _STANDALONE_HOST_SLOTS[preset][capability]
+    mode = override_mode or slot_mode
+    base = {
         "capability": capability,
-        "effective_mode": "online_api",
-        "status": "ready" if ready else "needs_configuration",
-        "reason": None if ready else "credential_missing",
-        "dispatch_target": "online_api" if ready else None,
-        "exit_code": 0 if ready else 2,
-        "provider_id": env_providers[0] if ready else None,
+        "effective_mode": mode,
+        "privacy_tier": "sensitive" if sensitive else privacy_tier,
+        "allow_cloud_override": allow_cloud_override,
+        "cloud_override_active": cloud_override,
+        "automatic_fallback_allowed": False,
+        "provider_id": None,
         "preset_id": None,
         "backend": "standalone",
     }
+    if sensitive:
+        base["local_first_recommended"] = True
+        base["privacy_advisory"] = "Prefer local processing for sensitive or biometric data."
+
+    reason = None
+    detail = None
+    if mode != "local" and (strict_local or (sensitive and not cloud_override)):
+        reason = "privacy_requires_local"
+        detail = (
+            "Strict local routing requires a local slot."
+            if strict_local
+            else "Sensitive requests default to local. Enable cloud routing explicitly to opt in."
+        )
+    elif mode == "host_agent" and preset == "headless_online":
+        reason = "host_agent_unavailable_in_headless_mode"
+        detail = "This slot is bound to host_agent, which is unavailable in headless mode."
+    elif mode == "host_agent" and sensitive and slot_mode != "host_agent":
+        reason = "host_agent_capability_unsupported"
+    elif mode == "online_api" and sensitive:
+        if not authorized:
+            reason = "authorization_required"
+            detail = "Sensitive online routing requires authorized=True."
+        elif max_cost_usd is None or not math.isfinite(max_cost_usd) or max_cost_usd <= 0:
+            reason = "invalid_cost_ceiling"
+            detail = "Sensitive online routing requires an explicit, finite, positive max_cost_usd."
+    if reason:
+        blocked = dict(base, status="blocked", reason=reason, dispatch_target=None, exit_code=2)
+        if detail:
+            blocked["detail"] = detail
+        return blocked
+
+    if mode == "online_api":
+        provider = next(
+            (pid for pid, env in STANDALONE_ENV_VARS.items() if os.environ.get(env, "").strip()),
+            None,
+        )
+        if provider is None:
+            return dict(
+                base, status="needs_configuration", reason="credential_missing",
+                dispatch_target=None, exit_code=2,
+            )
+        base["provider_id"] = provider
+    return dict(
+        base, status="ready", reason=None, dispatch_target=mode,
+        exit_code=EXIT_AWAITING_HOST_AGENT if mode == "host_agent" else 0,
+    )
 
 
 def resolve_mvp_capability_route(
@@ -226,7 +268,11 @@ def resolve_mvp_capability_route(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    biometric_data: bool = False,
     allow_cloud_override: bool = False,
+    override_mode: str | None = None,
+    authorized: bool = False,
+    max_cost_usd: float | None = None,
     secret_store: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve one MVP use case via MPG when installed, else standalone."""
@@ -235,22 +281,22 @@ def resolve_mvp_capability_route(
         router_mod = _shared("capability_router")
         catalog_mod = _shared("universal_catalog")
     except ContractError:
-        return _standalone_decision(
+        return _standalone_route(
             capability,
             host_runtime=host_runtime,
             strict_local=strict_local,
             privacy_tier=privacy_tier,
+            biometric_data=biometric_data,
             allow_cloud_override=allow_cloud_override,
+            override_mode=override_mode,
+            authorized=authorized,
+            max_cost_usd=max_cost_usd,
         )
-    override_mode, eff_strict, host_available = _override_mode_for_host(
-        capability,
-        host_runtime=host_runtime,
-        strict_local=strict_local,
-        privacy_tier=privacy_tier,
-        allow_cloud_override=allow_cloud_override,
+    r_store, preset = _routing_context(
+        router_mod, state_dir, capability, host_runtime,
+        sensitive=biometric_data or privacy_tier == "sensitive",
     )
-    resolved_dir = Path(state_dir) if state_dir is not None else None
-    r_store = router_mod.CapabilityRoutingStore(resolved_dir)
+    eff_strict = strict_local or preset == "strict_local"
     p_store = catalog_mod.UniversalProfileStore(r_store.state_dir)
     s_store = secret_store if secret_store is not None else _default_secret_store()
     return router_mod.resolve_capability_route(
@@ -259,10 +305,13 @@ def resolve_mvp_capability_route(
         profile_store=p_store,
         secret_store=s_store,
         privacy_tier=privacy_tier,
-        host_agent_available=host_available,
+        biometric_data=biometric_data,
+        host_agent_available=preset != "headless_online",
         strict_local=eff_strict,
         allow_cloud_override=allow_cloud_override,
-        override_mode=override_mode,
+        authorized=authorized,
+        max_cost_usd=max_cost_usd,
+        **({"override_mode": override_mode} if override_mode is not None else {}),
     )
 
 
@@ -321,9 +370,11 @@ def execute_mvp_universal_capability(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    biometric_data: bool = False,
     allow_cloud_override: bool = False,
+    override_mode: str | None = None,
     authorized: bool = False,
-    max_cost_usd: float = 0.0,
+    max_cost_usd: float | None = None,
     transport: Any | None = None,
     ledger_path: str | Path | None = None,
     secret_store: Any | None = None,
@@ -335,17 +386,13 @@ def execute_mvp_universal_capability(
     router_mod = _shared("capability_router")
     catalog_mod = _shared("universal_catalog")
     exec_mod = _shared("multimodal_execution")
-    override_mode, eff_strict, host_available = _override_mode_for_host(
-        capability,
-        host_runtime=host_runtime,
-        strict_local=strict_local,
-        privacy_tier=privacy_tier,
-        allow_cloud_override=allow_cloud_override,
+    r_store, preset = _routing_context(
+        router_mod, state_dir, capability, host_runtime,
+        sensitive=biometric_data or privacy_tier == "sensitive",
     )
+    eff_strict = strict_local or preset == "strict_local"
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    resolved_dir = Path(state_dir) if state_dir is not None else None
-    r_store = router_mod.CapabilityRoutingStore(resolved_dir)
     p_store = catalog_mod.UniversalProfileStore(r_store.state_dir)
     s_store = secret_store if secret_store is not None else _default_secret_store()
     instruction = prompt_text or f"Execute MVP task: {use_case_or_capability}"
@@ -364,15 +411,19 @@ def execute_mvp_universal_capability(
         secret_store=s_store,
         data_type="mvp_input",
         privacy_tier=privacy_tier,
-        host_agent_available=host_available,
+        biometric_data=biometric_data,
+        host_agent_available=preset != "headless_online",
         strict_local=eff_strict,
         allow_cloud_override=allow_cloud_override,
-        override_mode=override_mode,
         authorized=authorized,
-        max_cost_usd=float(max_cost_usd) if max_cost_usd and max_cost_usd > 0 else 0.0,
+        max_cost_usd=(
+            max_cost_usd if max_cost_usd is not None or biometric_data or privacy_tier == "sensitive"
+            else 0.0
+        ),
         request_id=request_id,
         transport=transport,
         ledger_path=ledger_path,
+        **({"override_mode": override_mode} if override_mode is not None else {}),
     )
     receipt: dict[str, Any] = {
         "schema": UNIVERSAL_GATEWAY_RECEIPT_SCHEMA,
@@ -387,6 +438,15 @@ def execute_mvp_universal_capability(
         "automatic_fallback": False,
         "gateway_result": result,
     }
+    metadata = result["metadata"]
+    receipt["cloud_override_active"] = bool(
+        metadata.get("local_first_recommended") and allow_cloud_override and not eff_strict
+    )
+    for field in ("local_first_recommended", "privacy_advisory"):
+        if field in metadata:
+            receipt[field] = metadata[field]
+    if result.get("error_message"):
+        receipt["detail"] = result["error_message"]
     receipt["receipt_sha256"] = payload_sha256(receipt, "receipt_sha256")
     atomic_write_json(receipt, out_dir / "universal-gateway-receipt.json")
     return receipt
@@ -400,7 +460,11 @@ def build_multimodal_route_plan(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    biometric_data: bool = False,
     allow_cloud_override: bool = False,
+    override_mode: str | None = None,
+    authorized: bool = False,
+    max_cost_usd: float | None = None,
     model_path: str | Path | None = None,
     prompt_version: str = "v2",
     endpoint: str | None = None,
@@ -413,20 +477,27 @@ def build_multimodal_route_plan(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        biometric_data=biometric_data,
         allow_cloud_override=allow_cloud_override,
+        override_mode=override_mode,
+        authorized=authorized,
+        max_cost_usd=max_cost_usd,
         secret_store=secret_store,
     )
     target = decision.get("dispatch_target")
-    if target == "local" or strict_local or (privacy_tier == "sensitive" and not allow_cloud_override):
+    if target == "local":
         if model_path is None:
             raise ContractError("local multimodal route requires model_path")
-        return build_local_multimodal_plan(
+        plan = build_local_multimodal_plan(
             frame_manifest_path,
             prompt_path,
             model_path,
             prompt_version=prompt_version,
             endpoint=endpoint or DEFAULT_LLAMA_ENDPOINT,
         )
+        plan.update({field: decision[field] for field in _ROUTE_FIELDS if field in decision})
+        plan["plan_sha256"] = payload_sha256(plan, "plan_sha256")
+        return plan
 
     frame_p = Path(frame_manifest_path).expanduser().resolve()
     prompt_p = Path(prompt_path).expanduser().resolve()
@@ -453,6 +524,7 @@ def build_multimodal_route_plan(
         "mutates_timeline": False,
         "automatic_fallback": False,
     }
+    plan.update({field: decision[field] for field in _ROUTE_FIELDS if field in decision})
     plan["plan_sha256"] = payload_sha256(plan, "plan_sha256")
     return plan
 
@@ -464,7 +536,11 @@ def build_tts_gateway_dispatch_plan(
     host_runtime: str | None = None,
     strict_local: bool = False,
     privacy_tier: str = "public",
+    biometric_data: bool = False,
     allow_cloud_override: bool = False,
+    override_mode: str | None = None,
+    authorized: bool = False,
+    max_cost_usd: float | None = None,
     secret_store: Any | None = None,
 ) -> dict[str, Any]:
     """Map validated TTS job chunks onto explicit `online_api` or `local` dispatch targets."""
@@ -476,10 +552,16 @@ def build_tts_gateway_dispatch_plan(
         host_runtime=host_runtime,
         strict_local=strict_local,
         privacy_tier=privacy_tier,
+        biometric_data=biometric_data,
         allow_cloud_override=allow_cloud_override,
+        override_mode=override_mode,
+        authorized=authorized,
+        max_cost_usd=max_cost_usd,
         secret_store=secret_store,
     )
-    target = decision.get("dispatch_target") or "local"
+    target = decision.get("dispatch_target")
+    if target is None and not (decision.get("local_first_recommended") or override_mode):
+        target = "local"
     provider_id = decision.get("provider_id")
     preset_id = decision.get("preset_id")
     chunks_out = [
@@ -489,7 +571,7 @@ def build_tts_gateway_dispatch_plan(
             "idempotency_key": row["idempotency_key"],
             "normalized_text": row["normalized_text"],
             "dispatch_target": target,
-            "provider_id": provider_id if target == "online_api" else "sherpa-onnx",
+            "provider_id": "sherpa-onnx" if target == "local" else provider_id,
             "preset_id": preset_id if target == "online_api" else None,
         }
         for row in tts_job.get("chunks") or []
@@ -500,13 +582,14 @@ def build_tts_gateway_dispatch_plan(
         "tts_job_sha256": tts_job["job_sha256"],
         "routing_status": decision.get("status"),
         "dispatch_target": target,
-        "provider_id": provider_id if target == "online_api" else "sherpa-onnx",
+        "provider_id": "sherpa-onnx" if target == "local" else provider_id,
         "preset_id": preset_id if target == "online_api" else None,
         "chunks": chunks_out,
         "candidate_only": True,
         "automatic_local_cloud_fallback": False,
         "tts_executed": False,
     }
+    plan.update({field: decision[field] for field in _ROUTE_FIELDS if field in decision})
     plan["dispatch_plan_sha256"] = payload_sha256(plan, "dispatch_plan_sha256")
     return plan
 
