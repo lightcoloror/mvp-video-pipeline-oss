@@ -116,3 +116,9 @@ A plan's explicit requirement is hash-bound and takes precedence over all
 fallback settings. If automatic redaction is disabled or unavailable, the
 required operation raises an error. Treat every skip as unredacted media. Existing
 rescan, adoption, and review gates still apply to redaction candidates.
+
+## About the Author
+
+I’m [Bingcan (Lucas) Huang](https://tuyujia.com.cn/acan/), an insurance broker with a background in Chinese medicine who builds software with AI in his spare time.
+
+You can also browse [my other tools](https://tuyujia.com.cn/acan/tools.html) or read [how I got here](https://tuyujia.com.cn/acan/cv/index.html).
